@@ -1,0 +1,182 @@
+import os
+import ast
+import pickle
+import numpy as np
+import requests
+from mcp.server.fastmcp import FastMCP
+
+# 初始化 MCP 服务器
+mcp = FastMCP("WSL_Local_Gateway")
+
+OLLAMA_BASE_URL = "http://localhost:11434"
+LLM_MODEL = "qwen2.5-coder:3b-instruct"
+EMBED_MODEL = "quentinz/bge-small-zh-v1.5:f16"
+
+# ==========================================
+# 核心组件：带黑名单与防爆机制的缓存引擎
+# ==========================================
+def get_cached_embeddings(target_dir):
+    """带目录黑名单、Token截断与绝对路径修复的增量缓存函数"""
+    
+    cache_file = os.path.join(os.path.abspath(target_dir), ".code_vector_cache.pkl")
+    exclude_dirs = {'.git', 'venv', 'env', '.venv', '__pycache__', 'node_modules', '.opencode'}
+    
+    file_paths = []
+    for root, dirs, files in os.walk(target_dir):
+        dirs[:] = [d for d in dirs if d not in exclude_dirs]
+        for file in files:
+            if file.endswith(".py"):
+                file_paths.append(os.path.join(root, file))
+                
+    if os.path.exists(cache_file):
+        with open(cache_file, "rb") as f:
+            cache = pickle.load(f)
+    else:
+        cache = {}
+
+    valid_files = []
+    embeddings = []
+    updated = False
+    
+    for path in file_paths:
+        try:
+            mtime = os.path.getmtime(path)
+            if path in cache and cache[path]['mtime'] == mtime:
+                embeddings.append(cache[path]['vector'])
+                valid_files.append(path)
+            else:
+                # 【终极防爆：头部+尾部提取法】绕过 512 Token 极限
+                with open(path, 'r', encoding='utf-8') as f:
+                    content = f.read()
+                    
+                # 策略：如果文件特别小，直接用；如果大，取头 1000 + 尾 1000，中间用 ... 连起来
+                # 这保证了发送给 Ollama 的内容永远不会超过约 2000 字符 (绝对在安全线内)
+                if len(content) > 1500:
+                    safe_content = content[:700] + "\n...\n" + content[-700:]
+                else:
+                    safe_content = content
+                
+                resp = requests.post(f"{OLLAMA_BASE_URL}/api/embed", json={
+                    "model": EMBED_MODEL,
+                    "input": safe_content
+                })
+                
+                if resp.status_code == 404:
+                    resp = requests.post(f"{OLLAMA_BASE_URL}/api/embeddings", json={
+                        "model": EMBED_MODEL,
+                        "prompt": safe_content
+                    })
+                    if resp.status_code == 200:
+                        vec = resp.json()["embedding"]
+                    else:
+                        print(f"\n[DEBUG 警告] Ollama 老 API 拒绝 [{path}]: {resp.text}\n", flush=True)
+                        continue
+                elif resp.status_code == 200:
+                    vec = resp.json()["embeddings"][0]
+                else:
+                    print(f"\n[DEBUG 警告] Ollama 新 API 拒绝 [{path}]: {resp.text}\n", flush=True)
+                    continue
+                    
+                embeddings.append(vec)
+                valid_files.append(path)
+                
+                cache[path] = {'mtime': mtime, 'vector': vec}
+                updated = True
+                print(f"[DEBUG 成功] 文件 {path} 向量化完成。", flush=True)
+                
+        except Exception as e:
+            print(f"\n[DEBUG 异常] 崩溃 [{path}]: {str(e)}\n", flush=True)
+            continue
+
+
+    if updated:
+        with open(cache_file, "wb") as f:
+            pickle.dump(cache, f)
+
+    return np.array(embeddings), valid_files
+
+# ==========================================
+# 工具 1：AST 代码分片与本地 LLM 摘要
+# ==========================================
+@mcp.tool()
+def analyze_local_code(file_path: str, focus_function: str = None) -> str:
+    """调用 Qwen2.5-Coder-3B 分析指定文件或函数"""
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            source = f.read()
+        
+        target_code = source
+        if focus_function:
+            tree = ast.parse(source)
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name == focus_function:
+                    lines = source.splitlines()[node.lineno - 1 : node.end_lineno]
+                    target_code = "\n".join(lines)
+                    break
+
+        prompt = f"""请简要分析以下代码的功能与潜在逻辑风险（200字以内）：
+```python
+{target_code}
+```"""
+        
+# 获取用户查询词的向量 (兼容双 API)
+        query_resp = requests.post(f"{OLLAMA_BASE_URL}/api/embed", json={"model": EMBED_MODEL, "input": query})
+        if query_resp.status_code == 404:
+            query_resp = requests.post(f"{OLLAMA_BASE_URL}/api/embeddings", json={"model": EMBED_MODEL, "prompt": query})
+            query_vec = np.array(query_resp.json()["embedding"])
+        else:
+            query_vec = np.array(query_resp.json()["embeddings"][0])
+        return resp.json().get("response", "分析失败")
+    except Exception as e:
+        return f"文件读取或解析失败: {str(e)}"
+
+# ==========================================
+# 工具 2：本地代码库向量检索
+# ==========================================
+@mcp.tool()
+def search_local_codebase(query: str, target_dir: str) -> str:
+    """
+    【强制要求】target_dir 必须传入当前工作区的绝对路径！
+    检索 target_dir 目录下的代码，返回最相关的代码片段。
+    """
+    try:
+        if not os.path.isabs(target_dir):
+            return "检索失败：target_dir 必须是绝对路径。"
+            
+        if not os.path.exists(target_dir):
+            return f"检索失败：目录 {target_dir} 不存在。"
+            
+        snippet_vecs, valid_files = get_cached_embeddings(target_dir)
+        
+        if len(valid_files) == 0:
+            return f"检索完毕：在目录 {target_dir} 下未找到任何 Python 代码文件。"
+            
+        query_resp = requests.post(f"{OLLAMA_BASE_URL}/api/embed", json={
+            "model": EMBED_MODEL,
+            "input": query
+        })
+        query_vec = np.array(query_resp.json()["embeddings"][0])
+        
+        similarities = np.dot(snippet_vecs, query_vec) / (np.linalg.norm(snippet_vecs, axis=1) * np.linalg.norm(query_vec))
+        
+        top_k = min(3, len(valid_files))
+        best_indices = np.argsort(similarities)[-top_k:][::-1]
+        
+        result = f"在 '{target_dir}' 中找到与 '{query}' 最相关的 {top_k} 个文件：\n\n"
+        for idx in best_indices:
+            file_path = valid_files[idx]
+            score = similarities[idx]
+            
+            with open(file_path, 'r', encoding='utf-8') as f:
+                lines = f.readlines()
+                preview = "".join(lines[:80])
+            
+            # 【语法修复】坚决保证在一行内完成 f-string 的闭合
+            result += f"--- 文件: {file_path} (匹配度: {score:.2f}) ---\n```python\n{preview}\n...\n```\n\n"
+            
+        return result
+    except Exception as e:
+        return f"本地检索失败: {str(e)}"
+
+if __name__ == "__main__":
+    mcp.run()

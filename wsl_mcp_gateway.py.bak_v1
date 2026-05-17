@@ -1,0 +1,73 @@
+import ast
+import requests
+import numpy as np
+from mcp.server.fastmcp import FastMCP
+
+# 初始化 MCP 服务器
+mcp = FastMCP("WSL_Local_Gateway")
+
+OLLAMA_BASE_URL = "http://localhost:11434"
+LLM_MODEL = "qwen2.5-coder:3b-instruct"
+EMBED_MODEL = "quentinz/bge-small-zh-v1.5:f16"
+
+@mcp.tool()
+def analyze_local_code(file_path: str, focus_function: str = None) -> str:
+    """调用 Qwen2.5-Coder-3B 分析指定文件或函数"""
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            source = f.read()
+        
+        target_code = source
+        if focus_function:
+            tree = ast.parse(source)
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name == focus_function:
+                    lines = source.splitlines()[node.lineno - 1 : node.end_lineno]
+                    target_code = "\n".join(lines)
+                    break
+
+        # 【核心修复点】使用 f""" 三引号，彻底解决换行转义截断问题
+        prompt = f"""请简要分析以下代码的功能与潜在逻辑风险（200字以内）：
+
+```python
+{target_code}
+```"""
+        
+        resp = requests.post(f"{OLLAMA_BASE_URL}/api/generate", json={
+            "model": LLM_MODEL,
+            "prompt": prompt,
+            "stream": False,
+            "options": {"num_ctx": 4096} # 锁定安全窗口，保护 1660Ti
+        })
+        return resp.json().get("response", "分析失败")
+    except Exception as e:
+        return f"文件读取或解析失败: {str(e)}"
+
+@mcp.tool()
+def search_code_semantics(query: str, code_snippets: list[str]) -> str:
+    """使用 bge-small 向量模型检索最相关的代码片段"""
+    try:
+        # 1. 批量获取候选代码片段的向量
+        embed_resp = requests.post(f"{OLLAMA_BASE_URL}/api/embed", json={
+            "model": EMBED_MODEL,
+            "input": code_snippets
+        })
+        snippet_vecs = np.array(embed_resp.json()["embeddings"])
+        
+        # 2. 获取查询词的向量
+        query_resp = requests.post(f"{OLLAMA_BASE_URL}/api/embed", json={
+            "model": EMBED_MODEL,
+            "input": query
+        })
+        query_vec = np.array(query_resp.json()["embeddings"][0])
+        
+        # 3. 矩阵运算计算余弦相似度
+        similarities = np.dot(snippet_vecs, query_vec) / (np.linalg.norm(snippet_vecs, axis=1) * np.linalg.norm(query_vec))
+        best_idx = np.argmax(similarities)
+        
+        return f"基于语义匹配，最相关的本地代码（匹配度 {similarities[best_idx]:.2f}）:\n{code_snippets[best_idx]}"
+    except Exception as e:
+        return f"向量检索失败: {str(e)}"
+
+if __name__ == "__main__":
+    mcp.run()
